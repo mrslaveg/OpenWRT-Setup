@@ -4,6 +4,9 @@ set -euo pipefail
 umask 077
 die(){ echo "ERROR: $*" >&2; exit 1; }
 host="${1:-192.168.1.1}"
+[[ "$host" == 192.168.1.1 ]] || die "Recovery workflow requires 192.168.1.1"
+iface="${2:-enp10s0}"
+[[ "$iface" =~ ^[a-zA-Z0-9_.-]+$ ]] || die "Invalid interface"
 [[ "$host" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Use router IPv4"
 for cmd in ssh curl sha256sum awk stat; do command -v "$cmd" >/dev/null || die "Missing $cmd"; done
 version=25.12.6
@@ -45,21 +48,59 @@ fetch preloader.bin 524f588dabb7c23dcecf148e793721ad4e451041acf124694486312e86ad
 fetch initramfs-recovery.itb e9b85fbd67275add1ea66a4fdc4745c8a2562a9ddffc609d66c08de804c2550c
 fetch squashfs-sysupgrade.itb f1fdb0f2fcafc9c82ac7c8d7f51ca6c8f5c04d552e686293cb42ba0721ca16ec
 echo "Preparation complete: $dest"
+(cd "$dest"; sha256sum -c backup.sha256)
+[[ $(ssh "$remote" ' . /etc/openwrt_release; echo "$DISTRIB_RELEASE"') == 25.12.6 ]] || die "Install official stock OpenWrt 25.12.6 first"
 
 
-# Run only after verified backups and all image downloads.
-read -r -p 'Type FLASH-WR3000S-V1 to replace BL2/FIP (risk of brick): ' answer
-[[ "$answer" == FLASH-WR3000S-V1 ]] || die "Cancelled"
+# Prepare recovery BEFORE any destructive operation.
+for cmd in dnsmasq atftp ip sudo scp; do command -v "$cmd" >/dev/null || die "Missing $cmd (Fedora: sudo dnf install dnsmasq atftp)"; done
+sudo -v
+ip -4 route get "$host" | grep -Fq "dev $iface " || die "Router is not reachable via $iface"
+tftp_ip=192.168.1.254
+tftp_name=openwrt-mediatek-filogic-cudy_wr3000s-v1-ubootmod-initramfs-recovery.itb
+tftp_root=$(mktemp -d /tmp/cudy-tftp.XXXXXX)
+chmod 755 "$tftp_root"
+cp "$dest/$prefix-initramfs-recovery.itb" "$tftp_root/$tftp_name"
+chmod 644 "$tftp_root/$tftp_name"
+added=0
+fw_added=0
+zone=''
+cleanup(){
+ if [[ -f "$tftp_root/server.pid" ]]; then sudo kill "$(cat "$tftp_root/server.pid")" 2>/dev/null || :; fi
+ if [[ "$fw_added" == 1 ]]; then sudo firewall-cmd --zone="$zone" --remove-service=tftp || :; fi
+ if [[ "$added" == 1 ]]; then sudo ip addr del "$tftp_ip/24" dev "$iface" || :; fi
+ rm -rf "$tftp_root"
+}
+trap cleanup EXIT
+if ! ip -4 addr show dev "$iface" | grep -Fq "inet $tftp_ip/"; then
+ sudo ip addr add "$tftp_ip/24" dev "$iface"
+ added=1
+fi
+if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state >/dev/null 2>&1; then
+ zone=$(sudo firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || :)
+ [[ -n "$zone" && "$zone" != "no zone" ]] || zone=$(sudo firewall-cmd --get-default-zone)
+ if ! sudo firewall-cmd --zone="$zone" --query-service=tftp >/dev/null; then
+  sudo firewall-cmd --zone="$zone" --add-service=tftp
+  fw_added=1
+ fi
+fi
+sudo dnsmasq --conf-file=/dev/null --port=0 --interface="$iface" --listen-address="$tftp_ip" --bind-interfaces --enable-tftp --tftp-root="$tftp_root" --pid-file="$tftp_root/server.pid" --log-facility="$tftp_root/tftp.log"
+atftp --get --option "mode octet" --local-file "$dest/recovery-test.itb" --remote-file "$tftp_name" "$tftp_ip"
+printf '%s  %s\n' e9b85fbd67275add1ea66a4fdc4745c8a2562a9ddffc609d66c08de804c2550c "$dest/recovery-test.itb" | sha256sum -c -
+rm -f "$dest/recovery-test.itb"
+echo "TFTP local transfer verified. Keep this terminal open until recovery finishes."
 ssh "$remote" 'apk update && apk add kmod-mtd-rw'
 for suffix in preloader.bin bl31-uboot.fip; do
  scp -O "$dest/$prefix-$suffix" "$remote:/tmp/$suffix"
 done
+read -r -p 'Type FLASH-WR3000S-V1 to replace BL2/FIP (risk of brick): ' answer
+[[ "$answer" == FLASH-WR3000S-V1 ]] || die "Cancelled"
 ssh "$remote" 'set -eu
 [ "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1 ]
 [ "$(cat /sys/class/mtd/mtd0/name)" = BL2 ]
 [ "$(cat /sys/class/mtd/mtd4/name)" = FIP ]
 printf "%s  %s\n" 524f588dabb7c23dcecf148e793721ad4e451041acf124694486312e86ada472 /tmp/preloader.bin a3ae513f301adbb19f0a2563cda2916cfb4bfac3cd46d6da0d6841dbb047bbbd /tmp/bl31-uboot.fip | sha256sum -c -
-insmod mtd-rw i_want_a_brick=1
+if [ $(( $(cat /sys/class/mtd/mtd0/flags) & 0x400 )) -eq 0 ]; then insmod mtd-rw i_want_a_brick=1; fi
 for dev in mtd0 mtd4; do
  flags=$(cat /sys/class/mtd/$dev/flags)
  [ $((flags & 0x400)) -ne 0 ]
@@ -68,7 +109,29 @@ mtd -e BL2 write /tmp/preloader.bin BL2
 mtd -e FIP write /tmp/bl31-uboot.fip FIP
 sync
 echo "FLASH SUCCESS"'
-echo "Bootloader written. Do not reboot before preparing TFTP recovery."
-echo "Recovery image: $dest/$prefix-initramfs-recovery.itb"
-echo "Final image: $dest/$prefix-squashfs-sysupgrade.itb"
-echo "Recovery and final installation require manual steps for now."
+echo "Cold power cycle router now. TFTP remains running."
+read -r -p "Press Enter after recovery has booted. "
+# Separate host key file for RAM recovery; do not change normal known_hosts.
+recover=(ssh -o ConnectTimeout=10 -o UserKnownHostsFile="$dest/recovery-known_hosts" -o StrictHostKeyChecking=accept-new "$remote")
+for i in {1..30}; do
+ if "${recover[@]}" 'test "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1-ubootmod' ; then break; fi
+ sleep 2
+done
+"${recover[@]}" 'set -eu; test "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1-ubootmod; grep -Eq "^mtd5: 07a40000 00020000 \"ubi\"$" /proc/mtd; test "$(stat -f -c %T /)" = tmpfs || test "$(stat -f -c %T /)" = ramfs; for x in ubidetach ubiformat ubiattach ubimkvol sysupgrade; do command -v "$x"; done'
+scp -O -o UserKnownHostsFile="$dest/recovery-known_hosts" -o StrictHostKeyChecking=accept-new "$dest/$prefix-squashfs-sysupgrade.itb" "$remote:/tmp/final.itb"
+"${recover[@]}" 'printf "%s  %s\n" f1fdb0f2fcafc9c82ac7c8d7f51ca6c8f5c04d552e686293cb42ba0721ca16ec /tmp/final.itb | sha256sum -c - && sysupgrade -T /tmp/final.itb'
+read -r -p 'Type FORMAT-UBI to erase old firmware and install new layout: ' answer
+[[ "$answer" == FORMAT-UBI ]] || die "Cancelled; router remains in recovery"
+"${recover[@]}" 'set -eu
+if [ -e /sys/class/ubi/ubi0/mtd_num ]; then
+ [ "$(cat /sys/class/ubi/ubi0/mtd_num)" = 5 ]
+ ubidetach -p /dev/mtd5
+fi
+ubiformat /dev/mtd5 -y
+ubiattach -p /dev/mtd5
+ubimkvol /dev/ubi0 -n 0 -N ubootenv -s 128KiB
+ubimkvol /dev/ubi0 -n 1 -N ubootenv2 -s 128KiB
+sync
+echo UBI_READY
+sysupgrade -n /tmp/final.itb'
+echo "Verify final boot and board layout before running setup-openwrt.sh."
