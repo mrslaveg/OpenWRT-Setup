@@ -53,7 +53,8 @@ echo "Preparation complete: $dest"
 
 
 # Prepare recovery BEFORE any destructive operation.
-for cmd in dnsmasq atftp ip sudo scp; do command -v "$cmd" >/dev/null || die "Missing $cmd (Fedora: sudo dnf install dnsmasq atftp)"; done
+for cmd in dnsmasq curl ip sudo scp; do command -v "$cmd" >/dev/null || die "Missing $cmd (Fedora: sudo dnf install dnsmasq curl)"; done
+curl --version | grep -E "^Protocols:.*[[:space:]]tftp([[:space:]]|$)" >/dev/null || die "curl lacks TFTP support"
 sudo -v
 ip -4 route get "$host" | grep -Fq "dev $iface " || die "Router is not reachable via $iface"
 tftp_ip=192.168.1.254
@@ -85,7 +86,7 @@ if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state >/dev/null 2>
  fi
 fi
 sudo dnsmasq --conf-file=/dev/null --port=0 --interface="$iface" --listen-address="$tftp_ip" --bind-interfaces --enable-tftp --tftp-root="$tftp_root" --pid-file="$tftp_root/server.pid" --log-facility="$tftp_root/tftp.log"
-atftp --get --option "mode octet" --local-file "$dest/recovery-test.itb" --remote-file "$tftp_name" "$tftp_ip"
+curl --fail --show-error --connect-timeout 10 --max-time 120 --output "$dest/recovery-test.itb" "tftp://$tftp_ip/$tftp_name"
 printf '%s  %s\n' e9b85fbd67275add1ea66a4fdc4745c8a2562a9ddffc609d66c08de804c2550c "$dest/recovery-test.itb" | sha256sum -c -
 rm -f "$dest/recovery-test.itb"
 echo "TFTP local transfer verified. Keep this terminal open until recovery finishes."
