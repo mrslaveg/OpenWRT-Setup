@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# Cudy WR3000S v1: non-destructive migration preparation on a Linux PC.
+# Cudy WR3000S v1: bootloader migration and recovery on a Linux PC.
 set -euo pipefail
 umask 077
 die(){ echo "ERROR: $*" >&2; exit 1; }
+resume=""
+if [[ "${1:-}" == --resume ]]; then
+ [[ $# -eq 2 ]] || die "Usage: $0 --resume BACKUP_DIRECTORY"
+ resume=$(realpath "$2")
+ shift 2
+fi
 host="${1:-192.168.1.1}"
 [[ "$host" == 192.168.1.1 ]] || die "Recovery workflow requires 192.168.1.1"
 iface="${2:-enp10s0}"
@@ -12,9 +18,14 @@ for cmd in ssh curl sha256sum awk stat; do command -v "$cmd" >/dev/null || die "
 version=25.12.6
 base="https://downloads.openwrt.org/releases/$version/targets/mediatek/filogic"
 prefix="openwrt-$version-mediatek-filogic-cudy_wr3000s-v1-ubootmod"
-dest=$(mktemp -d "$PWD/wr3000s-$(date +%Y%m%d-%H%M%S).XXXXXX")
-echo "Working directory: $dest"
 remote="root@$host"
+if [[ -n "$resume" ]]; then
+ dest="$resume"
+ [[ -f "$dest/backup.sha256" ]] || die "Backup manifest missing"
+ (cd "$dest"; sha256sum -c backup.sha256)
+else
+ dest=$(mktemp -d "$PWD/wr3000s-$(date +%Y%m%d-%H%M%S).XXXXXX")
+echo "Working directory: $dest"
 board=$(ssh "$remote" 'cat /tmp/sysinfo/board_name')
 case "$board" in
  cudy,wr3000s-v1) ;;
@@ -69,13 +80,16 @@ zone=''
 cleanup(){
  if [[ -f "$tftp_root/server.pid" ]]; then sudo kill "$(cat "$tftp_root/server.pid")" 2>/dev/null || :; fi
  if [[ "$fw_added" == 1 ]]; then sudo firewall-cmd --zone="$zone" --remove-service=tftp || :; fi
- if [[ "$added" == 1 ]]; then sudo ip addr del "$tftp_ip/24" dev "$iface" || :; fi
+ if [[ "$added" == 1 ]]; then sudo nmcli connection modify uuid "$nm_uuid" -ipv4.addresses "$tftp_ip/24" || :; sudo nmcli device reapply "$iface" || :; fi
  rm -rf "$tftp_root"
 }
 trap cleanup EXIT
 if ! ip -4 addr show dev "$iface" | grep -Fq "inet $tftp_ip/"; then
- sudo ip addr add "$tftp_ip/24" dev "$iface"
+ nm_uuid=$(nmcli -g GENERAL.CON-UUID device show "$iface")
+ [[ -n "$nm_uuid" && "$nm_uuid" != "--" ]] || die "Active NetworkManager profile required"
+ sudo nmcli connection modify uuid "$nm_uuid" +ipv4.addresses "$tftp_ip/24"
  added=1
+ sudo nmcli device reapply "$iface"
 fi
 if command -v firewall-cmd >/dev/null && sudo firewall-cmd --state >/dev/null 2>&1; then
  zone=$(sudo firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || :)
@@ -112,13 +126,15 @@ sync
 echo "FLASH SUCCESS"'
 echo "Cold power cycle router now. TFTP remains running."
 read -r -p "Press Enter after recovery has booted. "
+fi
 # Separate host key file for RAM recovery; do not change normal known_hosts.
 recover=(ssh -o ConnectTimeout=10 -o UserKnownHostsFile="$dest/recovery-known_hosts" -o StrictHostKeyChecking=accept-new "$remote")
 for i in {1..30}; do
  if "${recover[@]}" 'test "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1-ubootmod' ; then break; fi
  sleep 2
 done
-"${recover[@]}" 'set -eu; test "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1-ubootmod; grep -Eq "^mtd5: 07a40000 00020000 \"ubi\"$" /proc/mtd; test "$(stat -f -c %T /)" = tmpfs || test "$(stat -f -c %T /)" = ramfs; for x in ubidetach ubiformat ubiattach ubimkvol sysupgrade; do command -v "$x"; done'
+"${recover[@]}" 'set -eu; test "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1-ubootmod; grep -Eq "^mtd5: 07a40000 00020000 \"ubi\"$" /proc/mtd; awk '"'"'$2=="/" && ($3=="rootfs" || $3=="ramfs" || $3=="tmpfs"){ram=1} $2=="/" && ($3=="overlay" || $3=="overlayfs" || $3=="squashfs"){bad=1} $2=="/rom" || $2=="/overlay"{bad=1} END{exit !(ram && !bad)}'"'"' /proc/mounts; for x in ubidetach ubiformat ubiattach ubimkvol sysupgrade; do command -v "$x"; done'
+printf '%s  %s\n' f1fdb0f2fcafc9c82ac7c8d7f51ca6c8f5c04d552e686293cb42ba0721ca16ec "$dest/$prefix-squashfs-sysupgrade.itb" | sha256sum -c -
 scp -O -o UserKnownHostsFile="$dest/recovery-known_hosts" -o StrictHostKeyChecking=accept-new "$dest/$prefix-squashfs-sysupgrade.itb" "$remote:/tmp/final.itb"
 "${recover[@]}" 'printf "%s  %s\n" f1fdb0f2fcafc9c82ac7c8d7f51ca6c8f5c04d552e686293cb42ba0721ca16ec /tmp/final.itb | sha256sum -c - && sysupgrade -T /tmp/final.itb'
 read -r -p 'Type FORMAT-UBI to erase old firmware and install new layout: ' answer
