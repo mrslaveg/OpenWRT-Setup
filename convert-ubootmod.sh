@@ -45,4 +45,30 @@ fetch preloader.bin 524f588dabb7c23dcecf148e793721ad4e451041acf124694486312e86ad
 fetch initramfs-recovery.itb e9b85fbd67275add1ea66a4fdc4745c8a2562a9ddffc609d66c08de804c2550c
 fetch squashfs-sysupgrade.itb f1fdb0f2fcafc9c82ac7c8d7f51ca6c8f5c04d552e686293cb42ba0721ca16ec
 echo "Preparation complete: $dest"
-echo "No flash writes performed. Bootloader migration is not implemented yet."
+
+
+# Run only after verified backups and all image downloads.
+read -r -p 'Type FLASH-WR3000S-V1 to replace BL2/FIP (risk of brick): ' answer
+[[ "$answer" == FLASH-WR3000S-V1 ]] || die "Cancelled"
+ssh "$remote" 'apk update && apk add kmod-mtd-rw'
+for suffix in preloader.bin bl31-uboot.fip; do
+ scp -O "$dest/$prefix-$suffix" "$remote:/tmp/$suffix"
+done
+ssh "$remote" 'set -eu
+[ "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1 ]
+[ "$(cat /sys/class/mtd/mtd0/name)" = BL2 ]
+[ "$(cat /sys/class/mtd/mtd4/name)" = FIP ]
+printf "%s  %s\n" 524f588dabb7c23dcecf148e793721ad4e451041acf124694486312e86ada472 /tmp/preloader.bin a3ae513f301adbb19f0a2563cda2916cfb4bfac3cd46d6da0d6841dbb047bbbd /tmp/bl31-uboot.fip | sha256sum -c -
+insmod mtd-rw i_want_a_brick=1
+for dev in mtd0 mtd4; do
+ flags=$(cat /sys/class/mtd/$dev/flags)
+ [ $((flags & 0x400)) -ne 0 ]
+done
+mtd -e BL2 write /tmp/preloader.bin BL2
+mtd -e FIP write /tmp/bl31-uboot.fip FIP
+sync
+echo "FLASH SUCCESS"'
+echo "Bootloader written. Do not reboot before preparing TFTP recovery."
+echo "Recovery image: $dest/$prefix-initramfs-recovery.itb"
+echo "Final image: $dest/$prefix-squashfs-sysupgrade.itb"
+echo "Recovery and final installation require manual steps for now."
