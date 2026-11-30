@@ -12,7 +12,7 @@ trap 'exit 1' HUP INT TERM
 
 log "Пакеты и русский язык"
 apk update
-apk add luci-i18n-base-ru luci-ssl curl ca-bundle openssl-util
+apk add luci-i18n-base-ru luci-ssl curl ca-bundle
 uci set luci.main.lang=ru
 uci commit luci
 
@@ -122,13 +122,16 @@ awk -v replacement="$work/fetch-function" '
         skip=1; next
     }
     skip && /^}$/ {skip=0; next}
+    !skip && /^prompt_tls_self_signed\(\) \{$/ {
+        tls_count++; print; print "    return 0 # Local SSClash UI uses HTTP"; next
+    }
     !skip {print}
-    END {if(count != 1 || skip) exit 1}
+    END {if(count != 1 || tls_count != 1 || skip) exit 1}
 ' "$work/upstream.sh" > "$work/install.sh" || die "Upstream installer layout changed"
 sh -n "$work/install.sh"
 LAN_IP=$(uci get network.lan.ipaddr | cut -d/ -f1)
 [ -n "$LAN_IP" ] || die "No LAN IPv4"
-sh "$work/install.sh" --bind "$LAN_IP" --port 9091 --kernel=mihomo-stable --tls-self-signed
+sh "$work/install.sh" --bind "$LAN_IP" --port 9091 --kernel=mihomo-stable
 [ -x /opt/clash/bin/ssclash ] && [ -x /opt/clash/bin/clash ] && [ -x /etc/init.d/ssclash ] ||
     die "SSClash installation incomplete"
 
@@ -178,7 +181,7 @@ return view.extend({
         return E('div', {}, [
             E('h2', {}, 'SSClash-Go'),
             E('a', { 'class': 'btn cbi-button cbi-button-action',
-                     'href': 'https://$LAN_IP:9091/',
+                     'href': 'http://$LAN_IP:9091/',
                      'target': '_blank', 'rel': 'noopener noreferrer' },
               'Открыть SSClash-Go')
         ]);
@@ -207,7 +210,7 @@ uci commit wireless
 wifi reload
 
 log "Готово"
-printf 'LuCI: https://%s/\nSSClash-Go: https://%s:9091/\n' "$LAN_IP" "$LAN_IP"
+printf 'LuCI: https://%s/\nSSClash-Go: http://%s:9091/\n' "$LAN_IP" "$LAN_IP"
 if [ "$remote_ok" = 1 ]; then
     printf 'Удалённый LuCI: https://WAN-IP:7777/\n'
 else
