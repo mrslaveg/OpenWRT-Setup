@@ -64,7 +64,7 @@ echo "Preparation complete: $dest"
 
 
 # Prepare recovery BEFORE any destructive operation.
-for cmd in dnsmasq curl ip sudo scp; do command -v "$cmd" >/dev/null || die "Missing $cmd (Fedora: sudo dnf install dnsmasq curl)"; done
+for cmd in dnsmasq curl ip sudo scp nmcli; do command -v "$cmd" >/dev/null || die "Missing $cmd (Fedora: sudo dnf install dnsmasq curl)"; done
 curl --version | grep -E "^Protocols:.*[[:space:]]tftp([[:space:]]|$)" >/dev/null || die "curl lacks TFTP support"
 sudo -v
 ip -4 route get "$host" | grep -Fq "dev $iface " || die "Router is not reachable via $iface"
@@ -149,6 +149,35 @@ ubiattach -p /dev/mtd5
 ubimkvol /dev/ubi0 -n 0 -N ubootenv -s 128KiB
 ubimkvol /dev/ubi0 -n 1 -N ubootenv2 -s 128KiB
 sync
-echo UBI_READY
-sysupgrade -n /tmp/final.itb'
-echo "Verify final boot and board layout before running setup-openwrt.sh."
+echo UBI_READY'
+# Upgrade may terminate SSH/ubus before returning a status. Never retry blindly.
+upgrade_rc=0
+"${recover[@]}" 'sysupgrade -n /tmp/final.itb' || upgrade_rc=$?
+echo "sysupgrade SSH exit: $upgrade_rc; verifying installed system"
+# Fresh host keys are expected on the directly connected router.
+final=(ssh -o ConnectTimeout=5 -o BatchMode=yes -o UserKnownHostsFile="$dest/final-known_hosts" -o StrictHostKeyChecking=accept-new "$remote")
+verified=0
+for i in {1..60}; do
+ if "${final[@]}" 'set -eu
+ test "$(cat /tmp/sysinfo/board_name)" = cudy,wr3000s-v1-ubootmod
+ . /etc/openwrt_release
+ test "$DISTRIB_RELEASE" = 25.12.6
+ grep -Eq "^mtd5: 07a40000 00020000 \"ubi\"$" /proc/mtd
+ grep -q " /overlay " /proc/mounts
+ for name in ubootenv ubootenv2 fit rootfs_data; do
+  found=0
+  for f in /sys/class/ubi/ubi0_*/name; do
+   [ -f "$f" ] && [ "$(cat "$f")" = "$name" ] && found=1
+  done
+  [ "$found" = 1 ] || exit 1
+ done
+ df -h /overlay
+ ubinfo -a' > "$dest/final-verification.log" 2>&1; then
+  verified=1; break
+ fi
+ sleep 3
+done
+cat "$dest/final-verification.log"
+[[ "$verified" == 1 ]] || die "Final boot not verified; inspect router manually. Do not repeat bootloader flash."
+echo "SUCCESS: OpenWrt 25.12.6 U-Boot layout verified. Backups: $dest"
+echo "Run setup-openwrt.sh separately."
