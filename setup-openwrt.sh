@@ -80,63 +80,103 @@ else
     logread | grep -Ei 'uhttpd|certificate|tls' | tail -30 || :
 fi
 
-log "SSClash-Go"
-base=https://raw.githubusercontent.com/zerolabnet/SSClash-Go/main/packaging/openwrt
-# Scripts and release metadata are retrieved only from official hosts.
-curl -fSL --connect-timeout 10 --max-time 90 "$base/install-openwrt.sh" -o "$work/upstream.sh"
-mkdir -p "$work/etc/init.d"
-curl -fSL --connect-timeout 10 --max-time 90 "$base/etc/init.d/ssclash" -o "$work/etc/init.d/ssclash"
-sh -n "$work/etc/init.d/ssclash"
-
-# Extend the upstream download function only for release assets.
-# API metadata remains official; the upstream verifies both binary digests.
-cat > "$work/fetch-function" <<'FETCH'
-github_get_once() (
-    url="$1"
-    out="${2:-}"
-    max="${GITHUB_GET_MAX_TIME:-120}"
-    tmp=$(mktemp) || exit 1
-    trap 'rm -f "$tmp"' EXIT
-    case "$url" in
-        https://github.com/*/releases/download/*)
-            mirrors='https://gh-proxy.com/ https://ghfast.top/ https://ghproxy.net/' ;;
-        *) mirrors='' ;;
-    esac
-    for prefix in direct $mirrors; do
+log "SSClash-Go: собственная установка"
+apk add kmod-nft-tproxy kmod-tun ca-bundle wget-ssl
+. /etc/openwrt_release
+case "${DISTRIB_ARCH:-}" in
+    aarch64_*) arch=arm64 ;;
+    x86_64) arch=amd64 ;;
+    arm_*cortex-a*|arm_*neon-vfp*) arch=armv7 ;;
+    arm_*neon*|arm_*vfp*) arch=armv6 ;;
+    arm_*) arch=armv5 ;;
+    mipsel_*hardfloat*) arch=mipsle-hardfloat ;;
+    mipsel_*) arch=mipsle-softfloat ;;
+    mips_*hardfloat*) arch=mips-hardfloat ;;
+    mips_*) arch=mips-softfloat ;;
+    *) die "Unsupported architecture: ${DISTRIB_ARCH:-unknown}" ;;
+esac
+LAN_IP=$(uci get network.lan.ipaddr | cut -d/ -f1)
+case "$LAN_IP" in ''|*[!0-9.]*) die "No single LAN IPv4" ;; esac
+bin=/opt/clash/bin
+mkdir -p "$bin"
+stage="$bin/.setup-stage"
+mkdir "$stage" 2>/dev/null || die "Staging directory exists: $stage (remove only after confirming no installer is running)"
+trap 'rm -rf "$stage" "$work"' EXIT
+journal=/opt/clash/setup-install.log
+checkpoint() {
+    printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$journal"
+    printf '%s\n' "$*"
+    sync
+}
+release() {
+    curl -fsSL --connect-timeout 10 --max-time 60 \
+        "https://api.github.com/repos/$1/releases/latest" -o "$work/release.json"
+    jsonfilter -i "$work/release.json" -e '@.tag_name'
+}
+download_asset() (
+    repository="$1"; tag="$2"; asset="$3"; output="$4"
+    digest=$(jsonfilter -i "$work/release.json" -e "@.assets[@.name=\"$asset\"].digest")
+    case "$digest" in sha256:*) digest=${digest#sha256:} ;; *) exit 1 ;; esac
+    case "$digest" in *[!0-9a-fA-F]*) exit 1 ;; esac
+    [ "${#digest}" -eq 64 ] || exit 1
+    url="https://github.com/$repository/releases/download/$tag/$asset"
+    for prefix in direct https://gh-proxy.com/ https://ghfast.top/ https://ghproxy.net/; do
         [ "$prefix" != direct ] || prefix=''
-        printf '[download] %s%s\n' "$prefix" "$url" >&2
-        if curl -fL --progress-bar --show-error --connect-timeout 10 --speed-limit 1024 --speed-time 15 --max-time "$max" -o "$tmp" "$prefix$url" && [ -s "$tmp" ]; then
-            if [ -n "$out" ]; then cp "$tmp" "$out"; else cat "$tmp"; fi
-            exit $?
+        rm -f "$output"
+        printf '[download] %s%s\n' "$prefix" "$url"
+        if curl -fL --progress-bar --show-error --connect-timeout 10 \
+            --speed-limit 1024 --speed-time 15 --max-time 300 \
+            -o "$output" "$prefix$url" &&
+            printf '%s  %s\n' "$digest" "$output" | sha256sum -c -; then
+            exit 0
         fi
-        printf '[download] Failed: %s%s; trying next source\n' "$prefix" "$url" >&2
-        printf 'Download failed or stalled: %s%s\n' "$prefix" "$url" > "$FETCH_ERR"
-        rm -f "$tmp"
+        printf 'Download or SHA-256 failed; trying next source\n' >&2
     done
+    rm -f "$output"
     exit 1
 )
-FETCH
-# Fail closed if the upstream changes the expected function layout.
-awk -v replacement="$work/fetch-function" '
-    /^github_get_once\(\) \{$/ {
-        count++
-        while ((getline line < replacement) > 0) print line
-        close(replacement)
-        skip=1; next
-    }
-    skip && /^}$/ {skip=0; next}
-    !skip && /^prompt_tls_self_signed\(\) \{$/ {
-        tls_count++; print; print "    return 0 # Local SSClash UI uses HTTP"; next
-    }
-    !skip {print}
-    END {if(count != 1 || tls_count != 1 || skip) exit 1}
-' "$work/upstream.sh" > "$work/install.sh" || die "Upstream installer layout changed"
-sh -n "$work/install.sh"
-LAN_IP=$(uci get network.lan.ipaddr | cut -d/ -f1)
-[ -n "$LAN_IP" ] || die "No LAN IPv4"
-sh "$work/install.sh" --bind "$LAN_IP" --port 9091 --kernel=mihomo-stable
-[ -x /opt/clash/bin/ssclash ] && [ -x /opt/clash/bin/clash ] && [ -x /etc/init.d/ssclash ] ||
-    die "SSClash installation incomplete"
+command -v jsonfilter >/dev/null || die "jsonfilter missing"
+checkpoint "Architecture: $arch; fetching SSClash release"
+ss_tag=$(release zerolabnet/SSClash-Go) || die "SSClash API failed"
+case "$ss_tag" in v[0-9]*) ;; *) die "Invalid SSClash tag" ;; esac
+checkpoint "Downloading SSClash $ss_tag to flash"
+download_asset zerolabnet/SSClash-Go "$ss_tag" "ssclash-linux-$arch" "$stage/ssclash" || die "SSClash download failed"
+chmod 755 "$stage/ssclash"
+"$stage/ssclash" version || die "SSClash binary failed"
+checkpoint "SSClash verified; fetching Mihomo stable"
+mi_tag=$(release MetaCubeX/mihomo) || die "Mihomo API failed"
+case "$mi_tag" in v[0-9]*) ;; *) die "Invalid Mihomo tag" ;; esac
+mi_arch="$arch"
+[ "$arch" != amd64 ] || mi_arch=amd64-compatible
+checkpoint "Downloading Mihomo $mi_tag to flash"
+download_asset MetaCubeX/mihomo "$mi_tag" "mihomo-linux-$mi_arch-$mi_tag.gz" "$stage/mihomo.gz" || die "Mihomo download failed"
+checkpoint "Extracting Mihomo to flash"
+gunzip -c "$stage/mihomo.gz" > "$stage/clash" || die "Mihomo extraction failed"
+rm -f "$stage/mihomo.gz"
+chmod 755 "$stage/clash"
+checkpoint "Testing Mihomo binary"
+"$stage/clash" -v || die "Mihomo binary failed"
+checkpoint "Downloading official init service"
+curl -fsSL --connect-timeout 10 --max-time 60 \
+    "https://raw.githubusercontent.com/zerolabnet/SSClash-Go/$ss_tag/packaging/openwrt/etc/init.d/ssclash" \
+    -o "$work/init"
+sed -i "s|^[[:space:]]*# procd_set_param env SSCLASH_ADDR=.*|    procd_set_param env SSCLASH_ADDR=\"$LAN_IP:9091\"|" "$work/init"
+grep -Fq "SSCLASH_ADDR=\"$LAN_IP:9091\"" "$work/init" || die "Cannot configure service address"
+sh -n "$work/init"
+checkpoint "Installing verified binaries"
+if [ -x /etc/init.d/ssclash ]; then
+    /etc/init.d/ssclash stop
+fi
+mv -f "$stage/ssclash" "$bin/ssclash"
+mv -f "$stage/clash" "$bin/clash"
+mkdir -p /opt/clash/.ssclash /opt/clash/local-rules /opt/clash/rule-providers /opt/clash/proxy-providers /opt/clash/subscriptions /opt/clash/ui
+cp "$work/init" /etc/init.d/ssclash
+chmod 755 /etc/init.d/ssclash
+sync
+"$bin/ssclash" version
+"$bin/clash" -v
+checkpoint "Binaries installed; starting service"
+/etc/init.d/ssclash start
 
 log "Настройки SSClash-Go"
 settings=/opt/clash/.ssclash/settings
@@ -194,6 +234,7 @@ return view.extend({
     handleReset: null
 });
 JS
+chmod 644 /usr/share/luci/menu.d/setup-ssclash.json /www/luci-static/resources/view/setup-ssclash.js
 rm -f /tmp/luci-indexcache
 rm -rf /tmp/luci-modulecache
 
