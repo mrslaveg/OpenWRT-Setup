@@ -35,21 +35,50 @@ log "Пароль администратора OpenWrt"
 passwd root </dev/tty >/dev/tty
 
 log "Удалённое управление LuCI (HTTPS TCP/7777)"
-# Additional HTTPS listener; preserve existing LAN listeners.
-uci -q get uhttpd.main.listen_https | grep -qw '0.0.0.0:7777' ||
-    uci add_list uhttpd.main.listen_https='0.0.0.0:7777'
-uci commit uhttpd
-/etc/init.d/uhttpd restart
-netstat -lnt | grep -q ':7777 ' || die "HTTPS listener 7777 not found"
-uci set firewall.setup_luci=rule
-uci set firewall.setup_luci.name='Remote LuCI HTTPS'
-uci set firewall.setup_luci.src=wan
-uci set firewall.setup_luci.proto=tcp
-uci set firewall.setup_luci.dest_port=7777
-uci set firewall.setup_luci.family=ipv4
-uci set firewall.setup_luci.target=ACCEPT
-uci commit firewall
-/etc/init.d/firewall reload
+remote_ok=0
+setup_remote() {
+    # Close our WAN rule first, including on a repeat run.
+    uci set firewall.setup_luci=rule || return 1
+    uci set firewall.setup_luci.enabled=0 || return 1
+    uci commit firewall || return 1
+    /etc/init.d/firewall reload || return 1
+    if ! uci -q get uhttpd.main.listen_https | tr ' ' '\n' | grep -Fxq '0.0.0.0:7777'; then
+        uci add_list uhttpd.main.listen_https='0.0.0.0:7777' || return 1
+    fi
+    uci commit uhttpd || return 1
+    /etc/init.d/uhttpd restart || return 1
+    # uhttpd may generate its self-signed certificate asynchronously.
+    # -k is used only for this local loopback TLS readiness probe.
+    attempt=0
+    until curl -ksS --noproxy '*' --connect-timeout 2 --max-time 3 \
+        -o /dev/null https://127.0.0.1:7777/cgi-bin/luci/ 2>/dev/null; do
+        attempt=$((attempt+1))
+        [ "$attempt" -lt 30 ] || return 1
+        sleep 1
+    done
+    uci set firewall.setup_luci.name='Remote LuCI HTTPS' || return 1
+    uci set firewall.setup_luci.src=wan || return 1
+    uci set firewall.setup_luci.proto=tcp || return 1
+    uci set firewall.setup_luci.dest_port=7777 || return 1
+    uci set firewall.setup_luci.family=ipv4 || return 1
+    uci set firewall.setup_luci.target=ACCEPT || return 1
+    uci set firewall.setup_luci.enabled=1 || return 1
+    uci commit firewall || return 1
+    /etc/init.d/firewall reload || return 1
+}
+if setup_remote; then
+    remote_ok=1
+    printf 'HTTPS 7777: OK\n'
+else
+    printf 'WARNING: HTTPS 7777 failed; WAN access disabled. Continuing setup.\n' >&2
+    uci set firewall.setup_luci.enabled=0
+    uci commit firewall
+    /etc/init.d/firewall reload || die "Cannot safely disable WAN access"
+    uci show uhttpd
+    netstat -lntp || :
+    ls -l /etc/uhttpd.* 2>/dev/null || :
+    logread | grep -Ei 'uhttpd|certificate|tls' | tail -30 || :
+fi
 
 log "SSClash-Go"
 base=https://raw.githubusercontent.com/zerolabnet/SSClash-Go/main/packaging/openwrt
@@ -178,5 +207,10 @@ uci commit wireless
 wifi reload
 
 log "Готово"
-printf 'LuCI: https://%s/\nУдалённый LuCI: https://WAN-IP:7777/\nSSClash-Go: http://%s:9091/\n' "$LAN_IP" "$LAN_IP"
+printf 'LuCI: https://%s/\nSSClash-Go: http://%s:9091/\n' "$LAN_IP" "$LAN_IP"
+if [ "$remote_ok" = 1 ]; then
+    printf 'Удалённый LuCI: https://WAN-IP:7777/\n'
+else
+    printf 'Удалённый LuCI: не настроен (ошибка HTTPS).\n'
+fi
 printf 'Добавьте конфигурацию и нажмите Start в SSClash-Go.\n'
