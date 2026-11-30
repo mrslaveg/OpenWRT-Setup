@@ -105,10 +105,13 @@ github_get_once() (
     for prefix in direct $mirrors; do
         [ "$prefix" != direct ] || prefix=''
         printf '[download] %s%s\n' "$prefix" "$url" >&2
-        if curl -fSL --connect-timeout 10 --max-time "$max" -o "$tmp" "$prefix$url" 2>"$FETCH_ERR" && [ -s "$tmp" ]; then
+        if curl -fL --progress-bar --show-error --connect-timeout 10 --speed-limit 1024 --speed-time 15 --max-time "$max" -o "$tmp" "$prefix$url" && [ -s "$tmp" ]; then
             if [ -n "$out" ]; then cp "$tmp" "$out"; else cat "$tmp"; fi
             exit $?
         fi
+        printf '[download] Failed: %s%s; trying next source\n' "$prefix" "$url" >&2
+        printf 'Download failed or stalled: %s%s\n' "$prefix" "$url" > "$FETCH_ERR"
+        rm -f "$tmp"
     done
     exit 1
 )
