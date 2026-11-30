@@ -209,7 +209,7 @@ log "Пункт меню SSClash-Go в LuCI"
 mkdir -p /usr/share/luci/menu.d /www/luci-static/resources/view
 cat > /usr/share/luci/menu.d/setup-ssclash.json <<'JSON'
 {
-  "admin/services/setup-ssclash": {
+  "admin/setup-ssclash": {
     "title": "SSClash-Go",
     "order": 90,
     "action": { "type": "view", "path": "setup-ssclash" }
@@ -235,8 +235,10 @@ return view.extend({
 });
 JS
 chmod 644 /usr/share/luci/menu.d/setup-ssclash.json /www/luci-static/resources/view/setup-ssclash.js
-rm -f /tmp/luci-indexcache
+rm -f /tmp/luci-indexcache*
 rm -rf /tmp/luci-modulecache
+/etc/init.d/rpcd restart
+/etc/init.d/uhttpd restart
 
 log "Wi-Fi: регион RU, штатные SSID и пароли"
 for radio in $(uci show wireless | sed -n 's/^wireless\.\([^=]*\)=wifi-device$/\1/p'); do
