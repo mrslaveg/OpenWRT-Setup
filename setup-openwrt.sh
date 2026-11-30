@@ -194,6 +194,8 @@ set_option() {
 }
 set_option BLOCK_QUIC true
 set_option BLOCK_IPV6_FORWARD true
+set_option ENABLE_DNS_UPSTREAM true
+set_option ENABLE_DNS_REDIRECT false
 set_option PROXY_ROUTER_TRAFFIC false
 set_option BLOCK_KILL_SWITCH false
 set_option USE_TMPFS_RULES true
